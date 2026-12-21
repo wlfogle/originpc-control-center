@@ -71,13 +71,25 @@ export interface Profile {
   mappings: Record<string, Action>;
 }
 
-// --- backend-agent's additions (CONTRACT.md "commands to add") ---
+// Lighting and Linux control command parameters (see CONTRACT.md).
 
-export type EffectName = "wave" | "breathing" | "rainbow";
+export type EffectName = "wave" | "breathing" | "rainbow" | "scan" | "blink" | "random" | "snake";
+
+export interface LightingStatus {
+  running: boolean;
+  stopping: boolean;
+  effect: string | null;
+  speed: number;
+  brightness: number;
+  error: string | null;
+}
+
+export type TemperatureUnit = "F" | "C";
+export type TelemetrySource = "loading" | "preview" | "streaming" | "polling" | "stale" | "unavailable";
 
 export type PowerProfileName = "performance" | "balanced" | "power_save";
 
-export type FanModeName = "auto" | "silent";
+export type FanModeName = "auto" | "maximum" | "silent";
 
 // Payload of the periodic "system-stats" push event.
 export interface SystemStatsEvent {

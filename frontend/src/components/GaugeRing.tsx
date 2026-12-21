@@ -2,7 +2,7 @@ import type { CSSProperties } from "react";
 
 interface GaugeRingProps {
   label: string;
-  percent: number;
+  percent: number | null;
   color: string;
 }
 
@@ -13,7 +13,8 @@ interface GaugeRingProps {
  * percentage centered inside).
  */
 export function GaugeRing({ label, percent, color }: GaugeRingProps) {
-  const clamped = Math.max(0, Math.min(100, percent));
+  const valid = percent !== null && Number.isFinite(percent);
+  const clamped = valid ? Math.max(0, Math.min(100, percent)) : 0;
   const style = {
     "--gauge-color": color,
     "--gauge-percent": `${clamped}`,
@@ -22,7 +23,7 @@ export function GaugeRing({ label, percent, color }: GaugeRingProps) {
   return (
     <div className="gauge">
       <div className="gauge-ring" style={style}>
-        <div className="gauge-value">{Math.round(clamped)}%</div>
+        <div className="gauge-value">{valid ? `${Math.round(clamped)}%` : "—"}</div>
       </div>
       <div className="gauge-label">{label}</div>
     </div>

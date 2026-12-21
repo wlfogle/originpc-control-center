@@ -1,6 +1,6 @@
 // Canned fixtures used by `api.ts` only when the bundle is running outside
-// the actual Tauri webview (e.g. `vite dev` opened in a plain browser tab,
-// or before backend-agent's commands land). Never used inside the real app,
+// the actual Tauri webview (e.g. `vite dev` opened in a plain browser tab).
+// Never used inside the real app,
 // since `isTauri()` is true there and every call hits the real backend.
 
 import type { ConnectionStatus, PowerInfo, SensorSnapshot, SystemUsage } from "../types";

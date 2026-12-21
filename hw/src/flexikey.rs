@@ -89,6 +89,10 @@ pub enum FlexikeyError {
     NotRunning,
     #[error("Flexikey engine thread panicked")]
     EngineThreadPanicked,
+    #[error("invalid profile: {0}")]
+    InvalidProfile(String),
+    #[error("profile name or filename already exists: {0}")]
+    ProfileExists(String),
 }
 
 pub type Result<T> = std::result::Result<T, FlexikeyError>;
@@ -146,95 +150,238 @@ fn config_dir() -> PathBuf {
     base.join("originpc-control-center").join("flexikey")
 }
 
-fn profiles_index_path() -> PathBuf {
-    config_dir().join("profiles.json")
-}
-
-fn ensure_config_dir() -> Result<()> {
-    fs::create_dir_all(config_dir())?;
-    Ok(())
-}
-
 /// Sanitizes a profile name into a safe filename, matching the Python
 /// implementation's `''.join(c if c.isalnum() or c in '-_' else '_' ...)`.
 fn profile_path(name: &str) -> PathBuf {
     let safe: String = name
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     config_dir().join(format!("{safe}.json"))
 }
 
+static PROFILE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn validate_profile(profile: &Profile) -> Result<()> {
+    let name = profile.name.as_str();
+    if name.is_empty()
+        || name.len() > 64
+        || name.trim() != name
+        || name.eq_ignore_ascii_case("profiles")
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " _-".contains(c))
+    {
+        return Err(FlexikeyError::InvalidProfile(
+            "use 1–64 letters, numbers, spaces, underscores or hyphens; 'profiles' is reserved"
+                .into(),
+        ));
+    }
+    if profile.mappings.len() > MAX_REGISTERED_KEYCODE as usize {
+        return Err(FlexikeyError::InvalidProfile("too many mappings".into()));
+    }
+    let key = |name: &str| -> Result<()> {
+        let code = parse_key(name)?.code();
+        if code == 0 || code > MAX_REGISTERED_KEYCODE {
+            return Err(FlexikeyError::UnknownKey(name.into()));
+        }
+        Ok(())
+    };
+    for (source, action) in &profile.mappings {
+        key(source)?;
+        match action {
+            Action::Remap { target } => key(target)?,
+            Action::Combo { keys } => {
+                if keys.is_empty() || keys.len() > 16 {
+                    return Err(FlexikeyError::InvalidProfile(
+                        "combos need 1–16 keys".into(),
+                    ));
+                }
+                for name in keys {
+                    key(name)?;
+                }
+            }
+            Action::Text { text } => {
+                if text.len() > 4096 || !text.chars().all(|c| c == '\n' || (' '..='~').contains(&c))
+                {
+                    return Err(FlexikeyError::InvalidProfile(
+                        "text must be printable ASCII/newlines, at most 4096 bytes".into(),
+                    ));
+                }
+            }
+            Action::Launch { command } => {
+                if command.len() > 4096
+                    || command.contains('\0')
+                    || shlex::split(command)
+                        .is_none_or(|parts| parts.is_empty() || parts[0].is_empty())
+                {
+                    return Err(FlexikeyError::InvalidCommand(
+                        "enter a valid executable and arguments".into(),
+                    ));
+                }
+            }
+            Action::Disabled => {}
+        }
+    }
+    Ok(())
+}
+
+struct ProfileStore {
+    root: PathBuf,
+}
+impl ProfileStore {
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(profile_path(name).file_name().unwrap())
+    }
+    fn index(&self) -> Result<ProfilesIndex> {
+        let path = self.root.join("profiles.json");
+        if !path.exists() {
+            return Ok(ProfilesIndex::default());
+        }
+        // Never silently reset a corrupt index and subsequently overwrite it.
+        Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+    }
+    fn atomic<T: Serialize>(&self, path: &std::path::Path, value: &T) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(&self.root)?;
+        let temp = self.root.join(format!(
+            ".write-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(&serde_json::to_vec_pretty(value)?)?;
+            file.sync_all()?;
+            fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+    fn load(&self, name: &str) -> Result<Profile> {
+        if !self.index()?.profiles.iter().any(|n| n == name) {
+            return Err(FlexikeyError::UnknownProfile(name.into()));
+        }
+        let profile: Profile = serde_json::from_str(&fs::read_to_string(self.path(name))?)?;
+        if profile.name != name {
+            return Err(FlexikeyError::InvalidProfile(
+                "stored name does not match index".into(),
+            ));
+        }
+        Ok(profile)
+    }
+    fn save(&self, profile: &Profile) -> Result<()> {
+        validate_profile(profile)?;
+        let mut index = self.index()?;
+        let path = self.path(&profile.name);
+        if index
+            .profiles
+            .iter()
+            .any(|name| name != &profile.name && self.path(name) == path)
+        {
+            return Err(FlexikeyError::ProfileExists(profile.name.clone()));
+        }
+        let is_new = !index.profiles.contains(&profile.name);
+        if is_new {
+            if index.profiles.len() >= MAX_PROFILES {
+                return Err(FlexikeyError::ProfileLimitReached);
+            }
+            if path.exists() {
+                return Err(FlexikeyError::ProfileExists(profile.name.clone()));
+            }
+        }
+        self.atomic(&path, profile)?;
+        if is_new {
+            index.profiles.push(profile.name.clone());
+            if let Err(error) = self.atomic(&self.root.join("profiles.json"), &index) {
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+    fn rename(&self, old: &str, new: &str) -> Result<()> {
+        if old == new {
+            return self.load(old).map(|_| ());
+        }
+        let mut profile = self.load(old)?;
+        profile.name = new.into();
+        validate_profile(&profile)?;
+        let mut index = self.index()?;
+        let new_path = self.path(new);
+        if new_path.exists() || index.profiles.iter().any(|n| self.path(n) == new_path) {
+            return Err(FlexikeyError::ProfileExists(new.into()));
+        }
+        self.atomic(&new_path, &profile)?;
+        for name in &mut index.profiles {
+            if name == old {
+                *name = new.into();
+            }
+        }
+        if index.active_profile.as_deref() == Some(old) {
+            index.active_profile = Some(new.into());
+        }
+        if let Err(error) = self.atomic(&self.root.join("profiles.json"), &index) {
+            let _ = fs::remove_file(new_path);
+            return Err(error);
+        }
+        // Keep the old file on cleanup failure rather than discard either copy.
+        fs::remove_file(self.path(old))?;
+        Ok(())
+    }
+}
+
 pub fn load_profiles_index() -> Result<ProfilesIndex> {
-    ensure_config_dir()?;
-    let path = profiles_index_path();
-    if !path.exists() {
-        return Ok(ProfilesIndex::default());
-    }
-    // A corrupt index is recreated from scratch rather than surfaced as a
-    // hard error, matching the Python implementation's recovery behavior.
-    match fs::read_to_string(&path) {
-        Ok(contents) => Ok(serde_json::from_str(&contents).unwrap_or_default()),
-        Err(_) => Ok(ProfilesIndex::default()),
-    }
+    let _guard = PROFILE_LOCK.lock().unwrap();
+    ProfileStore { root: config_dir() }.index()
 }
-
-pub fn save_profiles_index(index: &ProfilesIndex) -> Result<()> {
-    ensure_config_dir()?;
-    let contents = serde_json::to_string_pretty(index)?;
-    fs::write(profiles_index_path(), contents)?;
-    Ok(())
-}
-
 pub fn load_profile(name: &str) -> Result<Profile> {
-    let path = profile_path(name);
-    if !path.exists() {
-        return Ok(Profile {
-            name: name.to_string(),
-            mappings: HashMap::new(),
-        });
-    }
-    let contents = fs::read_to_string(&path)?;
-    Ok(serde_json::from_str(&contents)?)
+    let _guard = PROFILE_LOCK.lock().unwrap();
+    ProfileStore { root: config_dir() }.load(name)
 }
-
 pub fn save_profile(profile: &Profile) -> Result<()> {
-    let mut index = load_profiles_index()?;
-    if !index.profiles.iter().any(|p| p == &profile.name) {
-        if index.profiles.len() >= MAX_PROFILES {
-            return Err(FlexikeyError::ProfileLimitReached);
-        }
-        index.profiles.push(profile.name.clone());
-        save_profiles_index(&index)?;
-    }
-    ensure_config_dir()?;
-    let contents = serde_json::to_string_pretty(profile)?;
-    fs::write(profile_path(&profile.name), contents)?;
-    Ok(())
+    let _guard = PROFILE_LOCK.lock().unwrap();
+    ProfileStore { root: config_dir() }.save(profile)
 }
-
+pub fn rename_profile(name: &str, new_name: &str) -> Result<()> {
+    let _guard = PROFILE_LOCK.lock().unwrap();
+    ProfileStore { root: config_dir() }.rename(name, new_name)
+}
 pub fn set_active_profile(name: &str) -> Result<()> {
-    let mut index = load_profiles_index()?;
-    if !index.profiles.iter().any(|p| p == name) {
-        return Err(FlexikeyError::UnknownProfile(name.to_string()));
-    }
-    index.active_profile = Some(name.to_string());
-    save_profiles_index(&index)
+    let _guard = PROFILE_LOCK.lock().unwrap();
+    let store = ProfileStore { root: config_dir() };
+    store.load(name)?;
+    let mut index = store.index()?;
+    index.active_profile = Some(name.into());
+    store.atomic(&store.root.join("profiles.json"), &index)
 }
-
 pub fn delete_profile(name: &str) -> Result<()> {
-    let mut index = load_profiles_index()?;
-    if let Some(pos) = index.profiles.iter().position(|p| p == name) {
-        index.profiles.remove(pos);
-        if index.active_profile.as_deref() == Some(name) {
-            index.active_profile = None;
-        }
-        save_profiles_index(&index)?;
+    let _guard = PROFILE_LOCK.lock().unwrap();
+    let store = ProfileStore { root: config_dir() };
+    store.load(name)?;
+    let mut index = store.index()?;
+    index.profiles.retain(|n| n != name);
+    if index.active_profile.as_deref() == Some(name) {
+        index.active_profile = None;
     }
-    let path = profile_path(name);
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
+    store.atomic(&store.root.join("profiles.json"), &index)?;
+    fs::remove_file(store.path(name))?;
     Ok(())
 }
 
@@ -459,7 +606,11 @@ impl FlexikeyEngine {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.lock().unwrap().is_some()
+        self.running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| !r.join_handle.is_finished())
     }
 
     /// Loads the active profile's mappings, grabs the physical keyboard,
@@ -471,6 +622,14 @@ impl FlexikeyEngine {
     /// nothing in the background.
     pub fn start(&self) -> Result<()> {
         let mut guard = self.running.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|engine| engine.join_handle.is_finished())
+        {
+            if let Some(engine) = guard.take() {
+                let _ = engine.join_handle.join();
+            }
+        }
         if guard.is_some() {
             return Err(FlexikeyError::AlreadyRunning);
         }
@@ -517,6 +676,7 @@ fn load_active_mappings() -> Result<HashMap<String, Action>> {
     let index = load_profiles_index()?;
     let active = index.active_profile.ok_or(FlexikeyError::NoActiveProfile)?;
     let profile = load_profile(&active)?;
+    validate_profile(&profile)?;
     if profile.mappings.is_empty() {
         return Err(FlexikeyError::NoMappingsConfigured);
     }
@@ -539,6 +699,9 @@ fn run_engine_loop(
         match device.fetch_events() {
             Ok(events) => {
                 for event in events {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if let EventSummary::Key(_, key_code, value) = event.destructure() {
                         let key_name = format!("{key_code:?}");
                         if let Some(action) = mappings.get(&key_name) {
@@ -547,7 +710,7 @@ fn run_engine_loop(
                             // release is swallowed (matches the Python
                             // implementation's macro-key semantics).
                             if value == 1 {
-                                dispatch_action(&mut player, action);
+                                dispatch_action(&mut player, action, &stop_flag);
                             }
                         } else if let Err(e) = player.passthrough(key_code.code(), value) {
                             eprintln!("flexikey: failed to passthrough key event: {e}");
@@ -570,7 +733,22 @@ fn run_engine_loop(
     }
 }
 
-fn dispatch_action(player: &mut MacroPlayer, action: &Action) {
+fn play_text_cancellable(
+    text: &str,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(char) -> Result<()>,
+) -> Result<()> {
+    for ch in text.chars() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        // Complete each tap/combo, including key releases, before observing stop.
+        emit(ch)?;
+    }
+    Ok(())
+}
+
+fn dispatch_action(player: &mut MacroPlayer, action: &Action, stop: &AtomicBool) {
     let result = match action {
         Action::Remap { target } => parse_key(target).and_then(|key| player.tap(key)),
         Action::Combo { keys } => keys
@@ -578,7 +756,7 @@ fn dispatch_action(player: &mut MacroPlayer, action: &Action) {
             .map(|k| parse_key(k))
             .collect::<Result<Vec<_>>>()
             .and_then(|codes| player.combo(&codes)),
-        Action::Text { text } => player.type_text(text),
+        Action::Text { text } => play_text_cancellable(text, stop, |ch| player.type_char(ch)),
         Action::Launch { command } => launch_command(command),
         Action::Disabled => Ok(()),
     };
@@ -611,6 +789,150 @@ fn launch_command(command: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancelled_text_never_emits_input() {
+        let stop = AtomicBool::new(true);
+        let mut emitted = String::new();
+        play_text_cancellable("secret-free fixture", &stop, |ch| {
+            emitted.push(ch);
+            Ok(())
+        })
+        .unwrap();
+        assert!(emitted.is_empty());
+    }
+    #[test]
+    fn text_stops_between_complete_characters() {
+        let stop = AtomicBool::new(false);
+        let mut emitted = String::new();
+        play_text_cancellable("fixture", &stop, |ch| {
+            emitted.push(ch);
+            stop.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(emitted, "f");
+    }
+    fn fixture() -> ProfileStore {
+        let name = format!(
+            "occ-profiles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        ProfileStore {
+            root: std::env::temp_dir().join(name),
+        }
+    }
+    #[test]
+    fn storage_rename_retains_mappings_and_active_selection() {
+        let store = fixture();
+        let profile = Profile {
+            name: "Gaming".into(),
+            mappings: HashMap::from([("KEY_A".into(), Action::Disabled)]),
+        };
+        store.save(&profile).unwrap();
+        let mut index = store.index().unwrap();
+        index.active_profile = Some("Gaming".into());
+        store
+            .atomic(&store.root.join("profiles.json"), &index)
+            .unwrap();
+        store.rename("Gaming", "Work").unwrap();
+        assert_eq!(
+            store.index().unwrap().active_profile.as_deref(),
+            Some("Work")
+        );
+        assert!(matches!(
+            store.load("Work").unwrap().mappings["KEY_A"],
+            Action::Disabled
+        ));
+        assert!(!store.path("Gaming").exists());
+        fs::remove_dir_all(store.root).unwrap();
+    }
+    #[test]
+    fn storage_rejects_alias_collisions_and_reserved_names_without_loss() {
+        let store = fixture();
+        store
+            .save(&Profile {
+                name: "My Profile".into(),
+                mappings: HashMap::new(),
+            })
+            .unwrap();
+        assert!(store
+            .save(&Profile {
+                name: "My_Profile".into(),
+                mappings: HashMap::new()
+            })
+            .is_err());
+        assert!(store.rename("My Profile", "My_Profile").is_err());
+        assert!(store
+            .save(&Profile {
+                name: "profiles".into(),
+                mappings: HashMap::new()
+            })
+            .is_err());
+        assert_eq!(store.index().unwrap().profiles, ["My Profile"]);
+        fs::remove_dir_all(store.root).unwrap();
+    }
+    #[test]
+    fn corrupt_index_is_never_silently_replaced() {
+        let store = fixture();
+        fs::create_dir_all(&store.root).unwrap();
+        fs::write(store.root.join("profiles.json"), "broken").unwrap();
+        assert!(store
+            .save(&Profile {
+                name: "Work".into(),
+                mappings: HashMap::new()
+            })
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(store.root.join("profiles.json")).unwrap(),
+            "broken"
+        );
+        fs::remove_dir_all(store.root).unwrap();
+    }
+    #[test]
+    fn storage_keeps_twelve_profile_limit_and_missing_profile_errors() {
+        let store = fixture();
+        for i in 0..12 {
+            store
+                .save(&Profile {
+                    name: format!("Profile{i}"),
+                    mappings: HashMap::new(),
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            store.save(&Profile {
+                name: "Extra".into(),
+                mappings: HashMap::new()
+            }),
+            Err(FlexikeyError::ProfileLimitReached)
+        ));
+        assert!(store.load("Unknown").is_err());
+        assert_eq!(store.index().unwrap().profiles.len(), 12);
+        fs::remove_dir_all(store.root).unwrap();
+    }
+    #[test]
+    fn profile_validation_rejects_unsupported_actions_before_device_access() {
+        for action in [
+            Action::Remap {
+                target: "INVALID".into(),
+            },
+            Action::Combo { keys: vec![] },
+            Action::Text {
+                text: "unsupported \u{1f600}".into(),
+            },
+            Action::Launch { command: "".into() },
+        ] {
+            assert!(validate_profile(&Profile {
+                name: "Work".into(),
+                mappings: HashMap::from([("KEY_A".into(), action)])
+            })
+            .is_err());
+        }
+    }
     #[test]
     fn profile_path_sanitizes_unsafe_characters() {
         // '.' and '/' are neither alphanumeric nor '-'/'_', so both are

@@ -19,16 +19,7 @@ use std::process::Command;
 /// rather than panicking - fan control is best-effort on hardware where
 /// NBFC isn't set up.
 pub fn set_fan_mode(mode: &str) -> Result<(), String> {
-    let args: &[&str] = match mode {
-        "auto" => &["set", "-a"],
-        "silent" => &["set", "-s", "30"],
-        other => {
-            return Err(format!(
-                "unknown fan mode '{other}' (expected \"auto\" or \"silent\")"
-            ))
-        }
-    };
-
+    let args = mode_args(mode)?;
     let output = Command::new("nbfc")
         .args(args)
         .output()
@@ -46,9 +37,31 @@ pub fn set_fan_mode(mode: &str) -> Result<(), String> {
     }
 }
 
+fn mode_args(mode: &str) -> Result<&'static [&'static str], String> {
+    let args: &[&str] = match mode {
+        "auto" => &["set", "-a"],
+        "silent" => &["set", "-s", "30"],
+        "maximum" => &["set", "-s", "100"],
+        other => {
+            return Err(format!(
+                "unknown fan mode '{other}' (expected \"auto\", \"maximum\" or \"silent\")"
+            ))
+        }
+    };
+
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fan_modes_map_to_exact_nbfc_requests_without_running_them() {
+        assert_eq!(mode_args("auto").unwrap(), ["set", "-a"]);
+        assert_eq!(mode_args("maximum").unwrap(), ["set", "-s", "100"]);
+        assert_eq!(mode_args("silent").unwrap(), ["set", "-s", "30"]);
+    }
 
     #[test]
     fn rejects_unknown_mode() {

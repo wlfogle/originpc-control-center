@@ -1,32 +1,20 @@
-import type { ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
+interface ModalProps { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode }
 
-interface ModalProps {
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-  footer?: ReactNode;
-}
-
-/**
- * Minimal modal dialog. Used for the "Fan Details" and "TLP Stats" detail
- * views - the native, in-app equivalent of the old app's "Fan GUI"/"TLP
- * Stats" buttons, which spawned an external terminal or a Qt dialog to show
- * the same kind of live/point-in-time detail. A modal here needs no
- * external process at all.
- */
 export function Modal({ title, onClose, children, footer }: ModalProps) {
-  return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <h3>{title}</h3>
-          <button className="modal-close" onClick={onClose} aria-label="Close">
-            ✕
-          </button>
-        </div>
-        <div className="modal-body">{children}</div>
-        {footer && <div className="modal-footer">{footer}</div>}
-      </div>
-    </div>
-  );
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => { dialog.close(); if (previous?.isConnected) previous.focus(); };
+  }, []);
+  return <dialog ref={ref} className="modal-box" aria-labelledby={titleId}
+    onCancel={e => { e.preventDefault(); onClose(); }}
+    onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-header"><h2 id={titleId}>{title}</h2><button onClick={onClose} aria-label="Close dialog">Close</button></div>
+    <div className="modal-body">{children}</div>
+    {footer && <div className="modal-footer">{footer}</div>}
+  </dialog>;
 }

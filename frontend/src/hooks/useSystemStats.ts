@@ -1,86 +1,51 @@
-import { useEffect, useRef, useState } from "react";
-import { getPowerInfo, getSensorSnapshot, getSystemUsage, listenSystemStats } from "../lib/api";
-import type { PowerInfo, SensorSnapshot, SystemUsage } from "../types";
+import { useEffect, useState } from "react";
+import { getPowerInfo, getSensorSnapshot, getSystemUsage, isPreview, listenSystemStats } from "../lib/api";
+import type { PowerInfo, SensorSnapshot, SystemUsage, TelemetrySource } from "../types";
 
-interface SystemStatsState {
+export interface SystemStatsState {
   sensors: SensorSnapshot | null;
   power: PowerInfo | null;
   usage: SystemUsage | null;
-  /** True while readings are arriving via the "system-stats" push event. */
-  live: boolean;
+  source: TelemetrySource;
+  error: string | null;
 }
-
-const POLL_CHECK_MS = 2500;
-// If no push event has arrived within this window, assume backend-agent's
-// "system-stats" emitter either hasn't landed yet or isn't running, and
-// fall back to polling the on-demand commands - per CONTRACT.md's note:
-// "fall back to polling get_sensor_snapshot/get_power_info if that lands
-// later". Once events resume, polling stops again automatically.
-const EVENT_STALE_MS = 4000;
-
-/**
- * Single shared subscription to system telemetry, used by both the sidebar
- * and the System tab so they never issue duplicate polls/listeners.
- */
 export function useSystemStats(): SystemStatsState {
-  const [sensors, setSensors] = useState<SensorSnapshot | null>(null);
-  const [power, setPower] = useState<PowerInfo | null>(null);
-  const [usage, setUsage] = useState<SystemUsage | null>(null);
-  const [live, setLive] = useState(false);
-  const lastEventAt = useRef(0);
-
+  const [state, setState] = useState<SystemStatsState>({ sensors: null, power: null, usage: null, source: "loading", error: null });
   useEffect(() => {
-    let cancelled = false;
+    let cancelled = false, polling = false, eventAt = 0, successAt = 0, revision = 0;
     let unlisten: (() => void) | undefined;
-
-    async function pollOnce() {
+    async function poll() {
+      if (polling || cancelled) return;
+      polling = true;
+      const startedRevision = revision;
       try {
-        const [sensorData, powerData, usageData] = await Promise.all([
-          getSensorSnapshot(),
-          getPowerInfo(),
-          getSystemUsage(),
-        ]);
-        if (!cancelled) {
-          setSensors(sensorData);
-          setPower(powerData);
-          setUsage(usageData);
+        // Wait for every request to settle, even if one fails early, so a
+        // slow sibling cannot overlap the next fallback poll.
+        const [sensorResult, powerResult, usageResult] = await Promise.allSettled([getSensorSnapshot(), getPowerInfo(), getSystemUsage()]);
+        if (sensorResult.status === "rejected") throw sensorResult.reason;
+        if (powerResult.status === "rejected") throw powerResult.reason;
+        if (usageResult.status === "rejected") throw usageResult.reason;
+        if (!cancelled && revision === startedRevision) {
+          successAt = Date.now();
+          setState({ sensors: sensorResult.value, power: powerResult.value, usage: usageResult.value, source: isPreview ? "preview" : "polling", error: null });
         }
-      } catch (err) {
-        console.error("Failed to poll system stats:", err);
-      }
+      } catch (e) {
+        if (!cancelled && revision === startedRevision) setState(s => ({ ...s, source: successAt ? "stale" : "unavailable", error: String(e) }));
+      } finally { polling = false; }
     }
-
-    listenSystemStats((payload) => {
+    void listenSystemStats(payload => {
       if (cancelled) return;
-      lastEventAt.current = Date.now();
-      setSensors(payload.sensors);
-      setPower(payload.power);
-      setUsage(payload.usage);
-      setLive(true);
-    }).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-
-    // Prime the view immediately, then periodically re-check whether the
-    // push event has gone quiet and poll on-demand if so.
-    pollOnce();
-    const interval = setInterval(() => {
-      if (Date.now() - lastEventAt.current > EVENT_STALE_MS) {
-        setLive(false);
-        pollOnce();
-      }
-    }, POLL_CHECK_MS);
-
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-      unlisten?.();
-    };
+      eventAt = Date.now(); successAt = eventAt; revision++;
+      setState({ ...payload, source: isPreview ? "preview" : "streaming", error: null });
+    }).then(fn => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(e => { if (!cancelled) setState(s => ({ ...s, error: `Subscription unavailable; using polling. ${String(e)}` })); });
+    void poll();
+    const timer = setInterval(() => {
+      const now = Date.now();
+      if (successAt && now - successAt > 8000) setState(s => ({ ...s, source: "stale" }));
+      if (now - eventAt > 4000) void poll();
+    }, 2500);
+    return () => { cancelled = true; clearInterval(timer); unlisten?.(); };
   }, []);
-
-  return { sensors, power, usage, live };
+  return state;
 }

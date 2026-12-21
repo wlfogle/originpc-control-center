@@ -1,137 +1,96 @@
-// Thin, typed wrappers around every Tauri command/event in CONTRACT.md.
-//
-// When this bundle isn't running inside the actual Tauri webview - e.g.
-// `vite dev` opened in a plain browser tab during frontend development,
-// which is how this tab set was built and exercised before backend-agent's
-// effect/power/fan commands and the "system-stats" event landed in a
-// parallel branch - `isTauri()` is false and every function here returns
-// canned mock data instead of letting `invoke` reject. Inside the real
-// Tauri app `isTauri()` is always true, so this fallback never triggers and
-// every call goes straight to the real backend command.
-
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ConnectionStatus, EffectName, FanModeName, LightingStatus, PowerInfo, PowerProfileName, Profile, ProfilesIndex, SensorSnapshot, SystemStatsEvent, SystemUsage } from "../types";
+import { MOCK_CONNECTION_STATUS, mockPowerInfo, mockSensorSnapshot, mockSystemUsage } from "./mockData";
+import { hexToColor, parseProfile, type LightingPreset } from "./uiModel";
 
-import type {
-  ConnectionStatus,
-  EffectName,
-  FanModeName,
-  PowerInfo,
-  PowerProfileName,
-  SensorSnapshot,
-  SystemStatsEvent,
-  SystemUsage,
-} from "../types";
-import {
-  MOCK_CONNECTION_STATUS,
-  mockPowerInfo,
-  mockSensorSnapshot,
-  mockSystemUsage,
-} from "./mockData";
-
-// --- Already implemented (Phase 1 scaffold) ---
-
-export async function getConnectionStatus(): Promise<ConnectionStatus> {
-  if (!isTauri()) return MOCK_CONNECTION_STATUS;
-  return invoke<ConnectionStatus>("get_connection_status");
+export const isPreview = !isTauri();
+let previewLighting: LightingStatus = { running: false, stopping: false, effect: null, speed: 5, brightness: 100, error: null };
+let previewEngine = false;
+export const getConnectionStatus = (): Promise<ConnectionStatus> => isPreview ? Promise.resolve(MOCK_CONNECTION_STATUS) : invoke("get_connection_status");
+export const getSensorSnapshot = (): Promise<SensorSnapshot> => isPreview ? Promise.resolve(mockSensorSnapshot()) : invoke("get_sensor_snapshot");
+export const getPowerInfo = (): Promise<PowerInfo> => isPreview ? Promise.resolve(mockPowerInfo()) : invoke("get_power_info");
+export const getSystemUsage = (): Promise<SystemUsage> => isPreview ? Promise.resolve(mockSystemUsage()) : invoke("get_system_usage");
+export const getLightingStatus = (): Promise<LightingStatus> => isPreview ? Promise.resolve({ ...previewLighting }) : invoke("get_lighting_status");
+export async function applyLightingScene(preset: LightingPreset): Promise<void> {
+  if (isPreview) { previewLighting = { ...previewLighting, running: false, stopping: false, effect: null, error: null, brightness: preset.brightness }; return; }
+  const colors = Object.fromEntries(Object.entries(preset.colors).map(([key, hex]) => [key, hexToColor(hex)]));
+  await invoke("set_lighting_scene", { colors, brightness: preset.brightness });
 }
-
-export async function setKeyColor(key: string, r: number, g: number, b: number): Promise<void> {
-  if (!isTauri()) {
-    console.info(`[mock] set_key_color(${key}, ${r}, ${g}, ${b})`);
-    return;
-  }
-  await invoke("set_key_color", { key, r, g, b });
+export async function startEffect(effect: EffectName, speed: number, brightness: number, hex: string): Promise<void> {
+  if (isPreview) { previewLighting = { running: true, stopping: false, effect, speed, brightness, error: null }; return; }
+  await invoke("start_effect", { effect, speed, brightness, color: hexToColor(hex) });
 }
-
-export async function setGroupColor(group: string, r: number, g: number, b: number): Promise<void> {
-  if (!isTauri()) {
-    console.info(`[mock] set_group_color(${group}, ${r}, ${g}, ${b})`);
-    return;
-  }
-  await invoke("set_group_color", { group, r, g, b });
-}
-
-export async function clearAllKeys(): Promise<void> {
-  if (!isTauri()) {
-    console.info("[mock] clear_all_keys()");
-    return;
-  }
-  await invoke("clear_all_keys");
-}
-
-export async function getSensorSnapshot(): Promise<SensorSnapshot> {
-  if (!isTauri()) return mockSensorSnapshot();
-  return invoke<SensorSnapshot>("get_sensor_snapshot");
-}
-
-export async function getPowerInfo(): Promise<PowerInfo> {
-  if (!isTauri()) return mockPowerInfo();
-  return invoke<PowerInfo>("get_power_info");
-}
-
-export async function getSystemUsage(): Promise<SystemUsage> {
-  if (!isTauri()) return mockSystemUsage();
-  return invoke<SystemUsage>("get_system_usage");
-}
-
-/** Text output of `tlp-stat -s`, for the "TLP Stats" detail view. */
-export async function getTlpStats(): Promise<string> {
-  if (!isTauri()) {
-    return "[mock] tlp-stat -s\n\nTLP Status\n  State            = enabled\n  Last run         = 12s ago\n  Mode             = battery\n  Power source     = AC\n";
-  }
-  return invoke<string>("get_tlp_stats");
-}
-
-// --- backend-agent's additions (parallel branch; signatures frozen in
-// CONTRACT.md, so it's safe to build against them ahead of the merge). ---
-
-export async function startEffect(effect: EffectName, speed: number): Promise<void> {
-  if (!isTauri()) {
-    console.info(`[mock] start_effect(${effect}, ${speed})`);
-    return;
-  }
-  await invoke("start_effect", { effect, speed });
-}
-
 export async function stopEffect(): Promise<void> {
-  if (!isTauri()) {
-    console.info("[mock] stop_effect()");
-    return;
-  }
+  if (isPreview) { previewLighting = { ...previewLighting, running: false, stopping: false, effect: null, error: null }; return; }
   await invoke("stop_effect");
 }
-
+export async function getTlpStats(): Promise<string> {
+  return isPreview ? "Browser preview — no TLP process was invoked." : invoke("get_tlp_stats");
+}
 export async function setPowerProfile(profile: PowerProfileName): Promise<void> {
-  if (!isTauri()) {
-    console.info(`[mock] set_power_profile(${profile})`);
-    return;
-  }
-  await invoke("set_power_profile", { profile });
+  if (!isPreview) await invoke("set_power_profile", { profile });
 }
-
 export async function setFanMode(mode: FanModeName): Promise<void> {
-  if (!isTauri()) {
-    console.info(`[mock] set_fan_mode(${mode})`);
-    return;
+  if (!isPreview) await invoke("set_fan_mode", { mode });
+}
+export async function listenSystemStats(callback: (payload: SystemStatsEvent) => void): Promise<UnlistenFn> {
+  if (isPreview) {
+    const timer = setInterval(() => callback({ sensors: mockSensorSnapshot(), power: mockPowerInfo(), usage: mockSystemUsage() }), 2000);
+    return () => clearInterval(timer);
   }
-  await invoke("set_fan_mode", { mode });
+  return listen<SystemStatsEvent>("system-stats", event => callback(event.payload));
 }
 
-/**
- * Subscribes to the backend's periodic "system-stats" push event and
- * returns an unlisten function. Outside of Tauri (dev-mode in a plain
- * browser), this instead runs a mock ~2s interval so the System tab and
- * sidebar remain exercisable without a running backend.
- */
-export async function listenSystemStats(
-  callback: (payload: SystemStatsEvent) => void,
-): Promise<UnlistenFn> {
-  if (!isTauri()) {
-    const interval = setInterval(() => {
-      callback({ sensors: mockSensorSnapshot(), power: mockPowerInfo(), usage: mockSystemUsage() });
-    }, 2000);
-    return () => clearInterval(interval);
-  }
-  return listen<SystemStatsEvent>("system-stats", (event) => callback(event.payload));
+interface PreviewStore { active: string | null; profiles: Profile[] }
+function previewStore(): PreviewStore {
+  const raw = localStorage.getItem("occ-preview-profiles");
+  if (!raw) return { active: null, profiles: [] };
+  const store = JSON.parse(raw) as PreviewStore;
+  if (!Array.isArray(store.profiles) || store.profiles.length > 12) throw new Error("Invalid browser preview profile store");
+  return { active: store.active, profiles: store.profiles.map(parseProfile) };
+}
+function writePreview(store: PreviewStore) { localStorage.setItem("occ-preview-profiles", JSON.stringify(store)); }
+export async function listProfiles(): Promise<ProfilesIndex> {
+  if (!isPreview) return invoke("list_flexikey_profiles");
+  const store = previewStore(); return { active_profile: store.active, profiles: store.profiles.map(p => p.name) };
+}
+export async function getProfile(name: string): Promise<Profile> {
+  if (!isPreview) return invoke("get_flexikey_profile", { name });
+  const profile = previewStore().profiles.find(p => p.name === name);
+  if (!profile) throw new Error("Unknown profile");
+  return structuredClone(profile);
+}
+export async function saveProfile(profile: Profile): Promise<void> {
+  const clean = parseProfile(profile);
+  if (!isPreview) return invoke("save_flexikey_profile", { profile: clean });
+  const store = previewStore(); const i = store.profiles.findIndex(p => p.name === clean.name);
+  if (i < 0) { if (store.profiles.length >= 12) throw new Error("Maximum 12 profiles"); store.profiles.push(clean); }
+  else store.profiles[i] = clean;
+  writePreview(store);
+}
+export async function renameProfile(name: string, newName: string): Promise<void> {
+  if (!isPreview) return invoke("rename_flexikey_profile", { name, newName });
+  const store = previewStore(); const p = store.profiles.find(p => p.name === name);
+  if (!p || store.profiles.some(p => p.name === newName)) throw new Error("Unknown source or duplicate profile name");
+  parseProfile({ ...p, name: newName }); p.name = newName;
+  if (store.active === name) store.active = newName;
+  writePreview(store);
+}
+export async function deleteProfile(name: string): Promise<void> {
+  if (!isPreview) return invoke("delete_flexikey_profile", { name });
+  const store = previewStore(); store.profiles = store.profiles.filter(p => p.name !== name);
+  if (store.active === name) store.active = null; writePreview(store);
+}
+export async function activateProfile(name: string): Promise<void> {
+  if (!isPreview) return invoke("set_active_flexikey_profile", { name });
+  const store = previewStore(); if (!store.profiles.some(p => p.name === name)) throw new Error("Unknown profile");
+  store.active = name; writePreview(store);
+}
+export async function engineStatus(): Promise<boolean> { return isPreview ? previewEngine : invoke("get_flexikey_status"); }
+export async function setEngine(enabled: boolean): Promise<void> {
+  if (!isPreview) return invoke(enabled ? "start_flexikey_engine" : "stop_flexikey_engine");
+  const store = previewStore();
+  if (enabled && !store.profiles.some(p => p.name === store.active && Object.keys(p.mappings).length)) throw new Error("Activate a profile with mappings first");
+  previewEngine = enabled;
 }
