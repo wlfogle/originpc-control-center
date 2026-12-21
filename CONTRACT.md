@@ -1,69 +1,96 @@
 # Tauri command/event contract
 
-This is the frozen interface between the frontend (`frontend/`) and the
-backend (`src-tauri/`). Changing a signature here requires updating both
-sides, so treat it as an API boundary. All types are defined once in Rust
-(`hw/src/{rgb,sensors,power}.rs`, serde-derived) and mirrored by hand in
-`frontend/src/types.ts` - keep them in sync.
+Current interface between `frontend/` and `src-tauri/src/lib.rs`.
+Rust serde types are mirrored in `frontend/src/types.ts`; update both
+sides and this document together when changing a shape or signature.
+These commands are implemented, not a future scaffold.
 
-## Already implemented (Phase 1 scaffold, verified on real hardware)
+Commands return `Result<T, String>` on Rust's side. Rejected commands
+surface a string error through Tauri. Filesystem/device operations use
+`tokio::task::spawn_blocking` from async commands; do not add blocking
+device I/O directly to the webview thread.
 
-- `get_connection_status() -> ConnectionStatus { connected: bool, device_path: string | null }`
-- `set_key_color(key: string, r: u8, g: u8, b: u8) -> void`
-- `set_group_color(group: string, r: u8, g: u8, b: u8) -> void`
-  - Valid `group` values: see `hw::keymap::KEY_GROUPS` (`wasd`, `arrow_keys`, `function_keys`, `numbers`, `letters`, `keypad`, `modifiers`, `spacebar`, `navigation`, `all_keys`).
-- `clear_all_keys() -> void`
-- `get_sensor_snapshot() -> SensorSnapshot { cpu, gpu, nvme, fans_rpm: TemperatureReading[] }` where `TemperatureReading = { label: string, celsius: number }`
-- `get_power_info() -> PowerInfo { battery_percent: number, ac_connected: bool, status: string, tlp_active: bool }`
+## Connection and RGB
 
-All commands return `Result<T, String>` on the Rust side (a plain error
-message string on failure) and are `async fn` with the actual device I/O
-inside `tokio::task::spawn_blocking` - **do not** call blocking I/O
-directly in a command body; wrap it, per the existing commands in
-`src-tauri/src/lib.rs`.
+- `get_connection_status() -> { connected: bool, device_path: string | null, error: string | null }`.
+  A successful connection supplies a path and null error; disconnection
+  supplies a null path and diagnostic error. Discovery opens only USB HID
+  controller `048d:8910`, identified through `/sys/class/hidraw`.
+- `set_key_color(key: string, r: u8, g: u8, b: u8) -> void`.
+- `set_group_color(group: string, r: u8, g: u8, b: u8) -> void`.
+  Group/key names come from `hw/src/keymap.rs`.
+- `clear_all_keys() -> void`.
+- `start_effect(effect: "wave" | "breathing" | "rainbow", speed: number) -> void`.
+- `stop_effect() -> void`.
 
-## backend-agent: commands to add
+Effect replacement/stopping requests cooperative cancellation, waits
+up to two seconds, then clears the keyboard. A genuinely blocked HID
+write cannot be interrupted by aborting its parent Tokio task.
 
-- `start_effect(effect: "wave" | "breathing" | "rainbow", speed: number) -> void` - spawns a cancellable Tokio task that calls `RgbController::apply_frame` at an animation cadence (diff-based, per the optimization notes in the plan). Track the running task's cancellation handle in `AppState`.
-- `stop_effect() -> void` - cancels the running effect task, if any.
-- `set_power_profile(profile: "performance" | "balanced" | "power_save") -> void` - wraps `hw::power::PowerReader::set_profile`.
-- `set_fan_mode(mode: "auto" | "silent") -> void` - fan control was not reverse-engineered in the Python app beyond shelling out to vendor tools; check `packages/originpc-control-center/src/hardware_optimizations.py` for what it actually did before assuming a protocol.
-- Replace frontend polling with a push model: a background Tokio task emits a `system-stats` event (payload: `{ sensors: SensorSnapshot, power: PowerInfo }`) every ~2s via `app_handle.emit(...)`. Keep the existing `get_sensor_snapshot`/`get_power_info` commands too (useful for on-demand refresh), but the frontend should switch its polling loop to `listen("system-stats", ...)`.
+## System information and controls
 
-## frontend-agent: UI to add
+- `get_sensor_snapshot() -> SensorSnapshot`.
+- `get_power_info() -> PowerInfo`.
+- `get_system_usage() -> SystemUsage`.
+- `get_tlp_stats() -> string`: output of `tlp-stat -s`.
+- `set_power_profile(profile: "performance" | "balanced" | "power_save") -> void`:
+  maps to `sudo -n tlp ac`, `sudo -n tlp start`, or `sudo -n tlp bat`,
+  respectively; requires separately configured privileges.
+- `set_fan_mode(mode: "auto" | "silent") -> void`: maps to
+  `nbfc set -a` or `nbfc set -s 30`, respectively.
 
-Build against the commands above (implemented and to-be-added). Four tabs
-matching the Python app's feature set (`packages/originpc-control-center/src/enhanced-professional-control-center.py`
-is the feature-reference, not a UI reference - don't aim for pixel parity):
-- **RGB Control**: color picker, group buttons (`set_group_color`), clear button, per-key picker (`set_key_color`) if time allows.
-- **System**: sensor/power display, subscribing to the `system-stats` event once backend-agent adds it (fall back to polling `get_sensor_snapshot`/`get_power_info` if that lands later).
-- **Effects**: buttons for `start_effect`/`stop_effect`.
-- **Key Bindings**: hosts the Flexikey profile UI (see flexikey-agent's contract below).
-`frontend/src/App.tsx` currently has a minimal working shell (connection status + preset colors + raw JSON dump) establishing the `invoke` pattern - replace its content, keep the pattern.
+`SensorSnapshot = { cpu, gpu, nvme, fans_rpm: TemperatureReading[] }`,
+where each field is an array and
+`TemperatureReading = { label: string, celsius: number }`.
+The legacy `fans_rpm[].celsius` field contains RPM, not degrees.
 
-## flexikey-agent: crate + commands + UI to add
+`PowerInfo = { battery_percent: number, ac_connected: bool,
+status: string, tlp_active: bool }`.
 
-New module `hw/src/flexikey.rs` (evdev grab + uinput virtual device + JSON
-profiles), reusing the **same profile file format and location** as the
-Python version for continuity: `~/.config/originpc-control-center/flexikey/`
-(index file `profiles.json` with `{ active_profile, profiles: string[] }`,
-one `<name>.json` per profile with `{ name, mappings: { [key: string]: Action } }`).
-See `packages/originpc-control-center/src/flexikey.py` for the exact JSON
-shapes (`Action` = `{type: "remap", target} | {type: "combo", keys} | {type: "text", text} | {type: "launch", command} | {type: "disabled"}`).
+`SystemUsage` contains numeric `cpu_percent`, `memory_percent`,
+`memory_used_gb`, `memory_total_gb`, `disk_percent`, `disk_used_gb`,
+`disk_total_gb`, `uptime_secs`, and a three-number `load_avg` array.
 
-Commands to add in `src-tauri/src/lib.rs` (thin wrappers over the new module, same `spawn_blocking` pattern):
-- `list_flexikey_profiles() -> { active_profile: string | null, profiles: string[] }`
-- `get_flexikey_profile(name: string) -> { name: string, mappings: Record<string, Action> }`
-- `save_flexikey_profile(profile: {...}) -> void`
-- `delete_flexikey_profile(name: string) -> void`
-- `set_active_flexikey_profile(name: string) -> void`
-- `capture_next_key() -> string` - blocks (in `spawn_blocking`) until one key event is read from the keyboard device, returns its evdev key name (e.g. `"KEY_F13"`).
-- `start_flexikey_engine() -> void` / `stop_flexikey_engine() -> void` - grabs/releases the keyboard device.
+The backend emits `system-stats` approximately every two seconds with
+`{ sensors: SensorSnapshot, power: PowerInfo, usage: SystemUsage }`.
+The on-demand getters remain available.
 
-## osd-lidmonitor-agent: window + binary to add
+## Flexikey
 
-- Background Tokio task (spawned at app startup in `src-tauri/src/lib.rs`) that opens the `clevo-hotkeys` kernel module's input device (look it up by name, `"Clevo WMI Hotkeys"`, via evdev device enumeration - don't hardcode `/dev/input/eventN`, it can shift) and on each key-down event emits:
-  - Tauri event `hotkey-event` with payload `HotkeyEventPayload = { key: string, label: string, icon: string }` (see `frontend/src/types.ts`; label/icon mapping mirrors `packages/originpc-control-center/src/hotkey_osd.py`'s `OSD_MESSAGES` table) to the `osd` window specifically.
-  - Show the `osd` window (`window.show()`), then hide it (`window.hide()`) after ~1.5s via a timer, matching the Python OSD's auto-hide behavior.
-- Extend `lid-monitor/src/main.rs` from its current `--clear-once` tool into the actual persistent daemon: multi-method lid-state detection mirroring `packages/originpc-control-center/src/lid-monitor-daemon.py::_check_lid_state()` (ACPI `/proc/acpi/button/lid/*/state` first - confirmed present and reliable on this hardware - then the other fallback methods), calling `RgbController::clear_all_keys()` on detected closure.
-- Update `packaging/originpc-lid-monitor.service` (copy the Python package's fixed version - already a correct `systemd --user` unit - and just repoint `ExecStart` at the new Rust binary path).
+- `list_flexikey_profiles() -> { active_profile: string | null, profiles: string[] }`.
+- `get_flexikey_profile(name: string) -> Profile`.
+- `save_flexikey_profile(profile: Profile) -> void`.
+- `delete_flexikey_profile(name: string) -> void`.
+- `set_active_flexikey_profile(name: string) -> void`.
+- `capture_next_key() -> string`: reads a keyboard event and returns
+  an evdev name such as `KEY_F13`; this waits for real input.
+- `start_flexikey_engine() -> void` / `stop_flexikey_engine() -> void`:
+  grabs/releases the source keyboard and manages a uinput device.
+
+Profiles use `~/.config/originpc-control-center/flexikey/`:
+`profiles.json` holds `{ active_profile, profiles }`; each profile file
+holds `{ name: string, mappings: Record<string, Action> }`.
+An `Action` is `{ type: "remap", target: string }`,
+`{ type: "combo", keys: string[] }`, `{ type: "text", text: string }`,
+`{ type: "launch", command: string }`, or `{ type: "disabled" }`.
+Keys/targets use evdev names. Launch actions execute user commands;
+profiles must be trusted.
+
+## Hotkey OSD and lid monitor
+
+The backend discovers the `Clevo WMI Hotkeys` input device by name.
+Recognized key-down events emit `hotkey-event` to the `osd` window with
+`{ key: string, label: string, icon: string }`. The window is shown and
+hidden about 1.5 seconds after the latest event. This reports hotkeys;
+it does not itself implement every firmware action.
+
+The separate `occ-lid-monitor` binary is not a Tauri command.
+With no arguments it monitors lid state; `--clear-once` writes a single
+keyboard-clear pass and exits. See `README.md` for access and fallback
+limitations before enabling its optional user service.
+
+## Browser preview
+
+Outside a Tauri webview, the frontend's API wrappers use sample data and
+simulated controls. That preview is distinct from hardware verification;
+the real desktop app invokes backend commands.

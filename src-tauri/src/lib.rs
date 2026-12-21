@@ -75,7 +75,8 @@ impl Default for AppState {
 #[derive(Serialize)]
 pub struct ConnectionStatus {
     pub connected: bool,
-    pub device_path: Option<&'static str>,
+    pub device_path: Option<String>,
+    pub error: Option<String>,
 }
 
 #[tauri::command]
@@ -83,9 +84,17 @@ async fn get_connection_status(
     state: tauri::State<'_, AppState>,
 ) -> Result<ConnectionStatus, String> {
     let rgb = state.rgb.clone();
-    tokio::task::spawn_blocking(move || ConnectionStatus {
-        connected: rgb.is_connected(),
-        device_path: rgb.current_device_path(),
+    tokio::task::spawn_blocking(move || match rgb.connect() {
+        Ok(path) => ConnectionStatus {
+            connected: true,
+            device_path: Some(path),
+            error: None,
+        },
+        Err(error) => ConnectionStatus {
+            connected: false,
+            device_path: None,
+            error: Some(error.to_string()),
+        },
     })
     .await
     .map_err(|e| e.to_string())

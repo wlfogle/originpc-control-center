@@ -21,6 +21,9 @@ export function useConnectionStatus(): ConnectionStatus | null {
         if (!cancelled) setStatus(result);
       } catch (err) {
         console.error("Failed to fetch connection status:", err);
+        if (!cancelled) {
+          setStatus({ connected: false, device_path: null, error: String(err) });
+        }
       }
     }
 

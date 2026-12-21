@@ -5,6 +5,7 @@
 export interface ConnectionStatus {
   connected: boolean;
   device_path: string | null;
+  error: string | null;
 }
 
 export interface TemperatureReading {

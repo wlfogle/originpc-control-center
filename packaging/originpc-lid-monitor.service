@@ -6,7 +6,7 @@ After=graphical-session.target
 Type=simple
 # systemd --user units already run as the invoking user, so no User=
 # directive (and no root) is needed - RGB access only requires the hidraw
-# udev permission from 99-originpc-rgb.rules.
+# udev permission from 70-originpc-rgb.rules.
 #
 # Needed by the daemon's "xset q" fallback lid-detection method (display
 # power state), since a --user unit doesn't automatically inherit the

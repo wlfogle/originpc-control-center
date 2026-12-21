@@ -12,21 +12,53 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use thiserror::Error;
 
 use crate::keymap::{KEYBOARD_MAP, KEY_GROUPS};
 
-/// Candidate hidraw device paths, tried in order. The real device is
-/// usually hidraw0, but other hidraw nodes may enumerate first depending on
-/// USB topology, so all are probed the same way the Python app did.
-const CANDIDATE_DEVICES: &[&str] = &["/dev/hidraw0", "/dev/hidraw1", "/dev/hidraw2", "/dev/hidraw3"];
+/// Fail closed: never probe an unrelated writable HID device with RGB packets.
+fn supported_identity(uevent: &str) -> bool {
+    let Some(id) = uevent.lines().find_map(|line| line.strip_prefix("HID_ID=")) else {
+        return false;
+    };
+    let values: Vec<_> = id.split(':').map(|v| u32::from_str_radix(v, 16)).collect();
+    matches!(values.as_slice(), [Ok(0x0003), Ok(0x048d), Ok(0x8910)])
+}
+
+fn candidate_devices(sysfs: &Path, dev: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(sysfs) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(number) = name.strip_prefix("hidraw") else {
+            continue;
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(uevent) = std::fs::read_to_string(entry.path().join("device/uevent")) else {
+            continue;
+        };
+        if supported_identity(&uevent) {
+            paths.push(dev.join(name.as_ref()));
+        }
+    }
+    paths.sort();
+    paths
+}
 
 #[derive(Debug, Error)]
 pub enum RgbError {
-    #[error("no writable RGB hidraw device found (checked {0:?})")]
-    DeviceNotFound(Vec<&'static str>),
+    #[error("No supported USB keyboard (048d:8910) detected. Check the model and lsusb; other HID devices are not opened.")]
+    DeviceNotFound,
+    #[error("Supported keyboard found but access was denied at {0:?}. Install packaging/70-originpc-rgb.rules and log out/in; do not run the GUI as root.")]
+    AccessDenied(Vec<PathBuf>),
     #[error("unknown key name: {0}")]
     UnknownKey(String),
     #[error("unknown key group: {0}")]
@@ -58,7 +90,7 @@ impl Color {
 /// "diff-based effects" optimization).
 struct DeviceState {
     file: File,
-    path: &'static str,
+    path: String,
     last_written: HashMap<u8, Color>,
 }
 
@@ -84,7 +116,12 @@ impl RgbController {
     /// True if a writable RGB device is currently reachable (opening it if
     /// not already open). Used by the UI's connection-status indicator.
     pub fn is_connected(&self) -> bool {
-        self.with_device(|_| Ok(())).is_ok()
+        self.connect().is_ok()
+    }
+
+    /// Open only a supported controller, returning an actionable error on failure.
+    pub fn connect(&self) -> Result<String> {
+        self.with_device(|state| Ok(state.path.clone()))
     }
 
     /// Runs `f` with a valid, open device handle, opening/reopening it as
@@ -109,21 +146,34 @@ impl RgbController {
     }
 
     fn open_device() -> Result<DeviceState> {
-        for &path in CANDIDATE_DEVICES {
-            if let Ok(file) = OpenOptions::new().write(true).open(path) {
-                return Ok(DeviceState {
-                    file,
-                    path,
-                    last_written: HashMap::new(),
-                });
+        let candidates = candidate_devices(Path::new("/sys/class/hidraw"), Path::new("/dev"));
+        let mut denied = Vec::new();
+        let mut other_error = None;
+        for path in candidates {
+            match OpenOptions::new().write(true).open(&path) {
+                Ok(file) => {
+                    return Ok(DeviceState {
+                        file,
+                        path: path.to_string_lossy().into_owned(),
+                        last_written: HashMap::new(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => denied.push(path),
+                Err(error) => other_error = Some(error),
             }
         }
-        Err(RgbError::DeviceNotFound(CANDIDATE_DEVICES.to_vec()))
+        if !denied.is_empty() {
+            Err(RgbError::AccessDenied(denied))
+        } else if let Some(error) = other_error {
+            Err(RgbError::Io(error))
+        } else {
+            Err(RgbError::DeviceNotFound)
+        }
     }
 
     /// Path of the currently-open device, if any (for diagnostics/UI).
-    pub fn current_device_path(&self) -> Option<&'static str> {
-        self.state.lock().unwrap().as_ref().map(|s| s.path)
+    pub fn current_device_path(&self) -> Option<String> {
+        self.state.lock().unwrap().as_ref().map(|s| s.path.clone())
     }
 
     fn send_raw(state: &mut DeviceState, key_index: u8, color: Color, force: bool) -> Result<()> {
@@ -198,6 +248,73 @@ impl RgbController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "occ-hid-test-{}-{}-{id}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn device(&self, name: &str, metadata: &str) {
+            let directory = self.0.join(name).join("device");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("uevent"), metadata).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn identity_requires_the_exact_usb_controller() {
+        assert!(supported_identity("HID_NAME=Keyboard\nHID_ID=0003:0000048D:00008910\n"));
+        for invalid in [
+            "",
+            "HID_ID=0003:0000048D:00008911",
+            "HID_ID=0003:00001234:00008910",
+            "HID_ID=0005:0000048D:00008910",
+            "HID_ID=not:hex:values",
+            "HID_ID=0003:048d:8910:extra",
+        ] {
+            assert!(!supported_identity(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn discovery_handles_reordering_and_skips_unrelated_devices() {
+        let fixture = Fixture::new();
+        fixture.device("hidraw0", "HID_ID=0003:00001234:00005678");
+        fixture.device("hidraw17", "HID_ID=0003:0000048D:00008910");
+        fixture.device("hidraw2", "HID_ID=0003:0000048D:00008910");
+        fixture.device("hidraw3", "missing identity");
+        fixture.device("hidrawbad", "HID_ID=0003:0000048D:00008910");
+        std::fs::create_dir(fixture.0.join("hidraw4")).unwrap();
+        assert_eq!(
+            candidate_devices(&fixture.0, Path::new("/fixture-dev")),
+            vec![PathBuf::from("/fixture-dev/hidraw17"), PathBuf::from("/fixture-dev/hidraw2")]
+        );
+    }
+
+    #[test]
+    fn discovery_without_sysfs_has_no_unsafe_fallback() {
+        let fixture = Fixture::new();
+        assert!(candidate_devices(&fixture.0.join("missing"), Path::new("/dev")).is_empty());
+        assert!(candidate_devices(&fixture.0, Path::new("/dev")).is_empty());
+    }
 
     #[test]
     fn color_off_is_all_zero() {

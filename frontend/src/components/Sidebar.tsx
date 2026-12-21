@@ -73,6 +73,7 @@ export function Sidebar({ connection, sensors, power, usage, live }: SidebarProp
           {connection === null ? "Checking…" : connected ? "Connected" : "Disconnected"}
         </div>
         {connection?.device_path && <p className="sidebar-detail">{connection.device_path}</p>}
+        {connection?.error && <p className="sidebar-detail" role="status">{connection.error}</p>}
       </section>
 
       <section className="sidebar-section">

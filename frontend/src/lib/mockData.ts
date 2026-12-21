@@ -8,6 +8,7 @@ import type { ConnectionStatus, PowerInfo, SensorSnapshot, SystemUsage } from ".
 export const MOCK_CONNECTION_STATUS: ConnectionStatus = {
   connected: true,
   device_path: "/dev/hidraw0 (mock)",
+  error: null,
 };
 
 function jitter(spread: number): number {

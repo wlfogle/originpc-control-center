@@ -1,88 +1,172 @@
-# OriginPC Control Center (Rust/Tauri)
+# OriginPC Control Center for Linux
 
-Linux control center for the OriginPC EON17-X (Clevo-based, ITE 8910 RGB
-keyboard controller, USB `048d:8910`): RGB lighting, fan/power/temperature
-monitoring, lighting effects, Flexikey key remapping/macros, and Fn-hotkey
-capture with an on-screen display.
+Unofficial, community-developed Rust/Tauri control center for the **OriginPC
+EON17-X (Clevo X370SNx)** with the **ITE RGB controller USB `048d:8910`**.
+Not affiliated with or endorsed by Origin PC, Clevo, or ITE.
 
-This is a Rust/Tauri rewrite of the previous PyQt5 implementation, migrated
-to fix a real UI-freeze bug (RGB writes ran synchronously on the Qt GUI
-thread) and to match the stack already used elsewhere in this repo
-(`packages/nexus-brain/desktop`, `packages/nexus-terminal`). The prior
-Python version is preserved on the `archive/legacy` branch
-(`git checkout archive/legacy -- packages/originpc-control-center`) per
-this repo's convention for superseded code.
+This is not a universal OriginPC driver. Other laptop models, keyboard
+layouts, and controllers are unverified. RGB discovery checks the USB HID
+identity in sysfs before opening a device; there is no arbitrary
+`/dev/hidraw0` fallback. Unsupported devices remain disconnected.
 
-## Structure
+## Features and limits
 
-- `hw/` - shared, GUI-independent Rust crate (`clevo-hw`): RGB protocol,
-  keymap/key-groups, hidraw discovery with a persistent device handle,
-  sensor/power readers with TTL caching, and the Flexikey evdev/uinput
-  engine. Used by both `src-tauri/` and the standalone `lid-monitor/`
-  binary, so the protocol is implemented exactly once.
-- `src-tauri/` - Tauri 2 backend. Every hardware-touching command is
-  `async fn` with the actual device I/O inside `tokio::task::spawn_blocking`
-  - this is what makes the UI-freeze bug structurally impossible here,
-  not just less likely.
-- `frontend/` - React + TypeScript + Vite UI: RGB Control, System, Effects,
-  and Key Bindings (Flexikey) tabs, plus a second transparent `osd` window
-  for Fn-hotkey popups.
-- `lid-monitor/` - standalone binary (no GUI dependency) that clears the
-  keyboard on lid close; runs as its own `systemd --user` service.
-- `kernel/clevo-hotkeys/` - small GPL DKMS kernel module that captures
-  Fn-hotkey events via this hardware's Clevo ACPI-WMI interface. Verified
-  bound and working on the reference machine.
-- `packaging/` - the udev rule (`99-originpc-rgb.rules`) and the
-  lid-monitor systemd unit.
-- `CONTRACT.md` - the frozen Tauri command/event contract between the
-  frontend and backend; read this before changing any command signature.
+- Per-key/group RGB control, clear, and wave/breathing/rainbow effects.
+- Sensor, battery, CPU, memory, disk, and uptime displays.
+- Flexikey key remapping, combinations, text, and command-launch profiles.
+- Optional Fn-hotkey OSD and standalone lid-close RGB monitor.
+- Fan controls require separately configured **NBFC**. "Silent" requests
+  a fixed **30% fan speed**, not an automatically temperature-safe curve.
+  Do not use it without a verified NBFC profile and thermal monitoring.
+- Power controls require separately installed **TLP** and administrator-
+  reviewed authorization for exactly `sudo -n tlp ac`, `tlp bat`, and
+  `tlp start`. The labels map to those TLP modes, not universal hardware
+  performance presets. Missing tools/permissions produce errors.
 
-## Build / run
+The source includes real hardware operations, not just a web mockup.
+Running the frontend in an ordinary browser deliberately uses labeled
+sample data; it does **not** validate the backend or control hardware.
+The RGB protocol and Fn-hotkey driver were developed on the reference
+machine. That historical testing does not certify every effect, service,
+kernel version, or laptop model.
 
-```bash
-# One-time: install the udev rule (RGB device access) and the
-# clevo-hotkeys kernel module via DKMS - see kernel/clevo-hotkeys/ and
-# packaging/99-originpc-rgb.rules for the exact rule/module.
+## Build from source
 
-cd frontend && npm install && npm run build && cd ..
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+Requirements: Linux, a current stable Rust toolchain, Node.js/npm, a C/C++
+build toolchain, pkg-config, GTK 3, WebKitGTK 4.1, and Ayatana AppIndicator
+development libraries. See the upstream [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux)
+for your distribution. No installation script runs automatically.
 
-# Dev loop (hot reload):
+From the repository root:
+
+```sh
+npm --prefix frontend ci
+npm --prefix frontend run build
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+The frontend must be built before a plain Cargo production build because
+the Tauri backend embeds `frontend/dist`. The GUI binary is
+`target/debug/originpc-control-center`; do not launch it until you have
+reviewed the hardware/access notes below. Run it as your regular desktop
+user, **not root**.
+
+For a development session or distribution bundles, install the Tauri 2
+CLI separately if needed (`cargo install tauri-cli --version '^2' --locked`):
+
+```sh
 cargo tauri dev
-
-# Production build (produces .deb/AppImage per src-tauri/tauri.conf.json):
 cargo tauri build
 ```
 
-A dedicated `install.sh` (udev rule + DKMS module + desktop entry +
-systemd unit installation, mirroring the archived Python package's
-installer) has not been written yet for this package - tracked as a
-follow-up, not a blocker for the app itself running from a built binary.
+The latter is configured to produce `.deb` and AppImage bundles, but
+this repository does not claim prebuilt or tested distribution artifacts.
+For a hardware-free UI preview only:
 
-## Protocol reference
+```sh
+npm --prefix frontend run dev
+```
 
-RGB: raw 16-byte writes to `/dev/hidraw0` (with hidraw1-3 fallback
-discovery): `[0xCC, 0x01, key_index, r, g, b, 0x00 * 10]`. See
-`hw/src/rgb.rs` and `hw/src/keymap.rs` for the full key index table -
-already validated against real hardware, do not change without
-re-testing on a device.
+## Hardware access and optional integration
 
-Fn hotkeys: the `clevo-hotkeys` kernel module binds to this laptop's
-Clevo ACPI-WMI GUID (`ABBC0F6B-8EA1-11D1-...`) and reports events through
-a standard Linux input device named "Clevo WMI Hotkeys" - see
-`src-tauri/src/hotkey_osd.rs`.
+### RGB
 
-## Known follow-ups
+Check `lsusb` for USB `048d:8910` before configuring access.
+`packaging/70-originpc-rgb.rules` grants access only to the active local
+session using `uaccess`, rather than making every hidraw node writable.
+An administrator can review and install it:
 
-- No `install.sh` yet (see above).
-- GPU/CPU overclocking is deliberately not implemented - no safe, vetted
-  Linux interface exists for this hardware (see the archived Python
-  package's README on `archive/legacy` for the research behind that
-  decision, which still applies).
-- Several effect/fan/power code paths are compile-verified and
-  unit-tested but need real-hardware confirmation (visual effect quality,
-  `nbfc`/`tlp` presence on the target machine, a narrow lazy-abort race in
-  `stop_effect` where an in-flight write can land just after a stop is
-  issued) - see the migration PR description for the full list.
+```sh
+sudo install -m 0644 packaging/70-originpc-rgb.rules /etc/udev/rules.d/70-originpc-rgb.rules
+sudo udevadm control --reload-rules
+```
+
+Log out and back in or reconnect the device for permissions to take
+effect. An older `99-originpc-rgb.rules` granting `MODE="0666"` can
+override this policy: have an administrator inspect and remove/replace
+that old rule if present. Do not apply blanket `chmod`, grant global
+input access, or run the GUI as root. The app distinguishes an unsupported
+controller from denied access.
+
+RGB uses unchanged 16-byte packets
+`[0xCC, 0x01, key_index, r, g, b, 0x00 * 10]`; see `hw/src/rgb.rs`
+and `hw/src/keymap.rs`. Do not broaden the USB allowlist or change the
+packet/key map without validation on the target hardware.
+
+### Optional components
+
+- **Lid monitor:** `lid-monitor/` builds `occ-lid-monitor`. The optional
+  user unit expects it at
+  `~/.local/share/originpc-control-center/occ-lid-monitor`.
+  Review `packaging/originpc-lid-monitor.service` before installing it
+  under `~/.config/systemd/user/`; it is not enabled automatically.
+  ACPI lid state is preferred. Fallbacks include display/session state
+  and the legacy `/tmp/test_lid_closed` marker, so non-ACPI detections
+  are not proof that the physical lid is closed.
+- **Fn-hotkey OSD:** the optional `kernel/clevo-hotkeys/` GPL module
+  exposes an input device named `Clevo WMI Hotkeys`. It enables Clevo WMI
+  notifications when loaded. Installation needs a kernel-compatible
+  build, administrator review, and potentially Secure Boot signing.
+  The RGB udev rule does not grant access to this input device.
+- **Flexikey:** requires access to the intended keyboard evdev device
+  and `/dev/uinput`; it grabs and re-emits keyboard input. Granting those
+  permissions can expose keystrokes or allow input injection. Do not
+  import untrusted profiles: launch actions execute commands as your
+  user. Profiles live under
+  `~/.config/originpc-control-center/flexikey/`.
+
+No installer, kernel loader, input-permission policy, or automatic
+privilege escalation is provided. Configure only the optional features
+you understand and need.
+
+## Development and known limitations
+
+- `hw/`: shared GUI-independent RGB, key map, sensors, power, usage,
+  and Flexikey implementation.
+- `src-tauri/`: Tauri 2 backend, effects, fan control, tray, and OSD.
+- `frontend/`: React/TypeScript/Vite UI.
+- `lid-monitor/`, `kernel/clevo-hotkeys/`, `packaging/`: optional
+  integrations described above.
+- `CONTRACT.md`: current frontend/backend command and event interface.
+
+Hardware I/O commands generally use blocking workers rather than the
+webview thread. This is not a guarantee against driver hangs: a blocked
+HID operation cannot be forcibly cancelled by aborting a Tokio task.
+The effect-stop path has a two-second grace timeout, and a wedged
+in-flight write remains a known limitation. CPU/GPU overclocking is not
+implemented. Do not run two RGB writers against the same controller.
+
+For compatibility reports, include the model/board, distribution, kernel,
+USB ID, and exact error. Remove serial numbers, credentials, and private
+profile commands before posting logs.
+
+### Standalone verification (2026-12-21)
+
+The frontend TypeScript/production build, locked Cargo workspace build,
+all 25 Rust unit tests (18 shared hardware-library tests and 7 backend
+tests), and strict all-target Clippy check passed. The discovery tests use
+temporary sysfs fixtures to reject unrelated/malformed identities and
+handle reordered device nodes without opening real HID devices.
+
+These checks did not launch the GUI, install a udev rule, load/build the
+kernel module, enable services, exercise real keyboard/fan/power controls,
+or build distribution bundles. The existing installed app was not replaced.
+
+## Provenance and licensing
+
+Extracted with app-only history from
+[`wlfogle/nexus-os`](https://github.com/wlfogle/nexus-os), path
+`packages/originpc-control-center`, at source commit
+`dc378d5a62256dfef76d8ccf23070280c20dab70`. History filtering changes
+commit IDs; the extracted rewrite commit is
+`704ca6e2a08548403adda671dbf3ec744d181864`. Earlier Python files remain
+in the parent historical commit, not an `archive/legacy` branch here.
+This does not establish which commit produced an already installed binary.
+
+Application code is **MIT** (see `LICENSE`), consistent with its existing
+Cargo workspace declaration. `kernel/clevo-hotkeys/` is separately
+**GPL-2.0-or-later**, as declared by its SPDX header; see its `COPYING`.
+Dependencies retain their respective licenses. Vendor/product names
+identify compatibility and do not imply endorsement.
